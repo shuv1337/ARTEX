@@ -2,6 +2,8 @@
 # Runs as uid/gid 10001, read-only rootfs, cap_drop ALL, no-new-privileges,
 # mounted ONLY with /app/data/tasks/<id>:/workspace:rw and connected ONLY to
 # the per-task internal network artex-task-<id>.
+# Fork addition: see the panel-tools stage below.
+ARG ARTEX_PANEL_IMAGE=artex:local
 FROM --platform=$BUILDPLATFORM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS wrap-build
 WORKDIR /src
 ARG TARGETOS=linux
@@ -48,6 +50,11 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-adb-broker ./cmd/artex-adb-broker \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/adb ./cmd/artex-adb \
  && CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/artex-android-surface ./cmd/artex-android-surface
+
+# Fork addition (lab/worker-full-toolset): the scanners the panel image carries,
+# taken from that image so their pins and checksums live in one place
+# (Dockerfile). Build the panel first: `docker compose build artex`.
+FROM ${ARTEX_PANEL_IMAGE} AS panel-tools
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG TARGETARCH
@@ -145,6 +152,53 @@ RUN chmod 0755 /usr/local/bin/ffuf
 COPY wordlists/ /opt/wordlists/
 RUN chmod -R a+rX /opt/wordlists
 
+# ---- Fork addition: full toolset in the sandboxed worker -------------------
+# Agent commands run here, not in the panel, so the panel's scanners were out
+# of reach in ARTEX_SANDBOX=required. Everything below still runs as uid 10001
+# with no capabilities on the task's internal network: tools reach a target
+# only through the task egress proxy, so task scope applies to them too.
+# Tools that need raw sockets (arp-scan, fping, SYN scans) are left out: they
+# cannot work here.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      hydra ncrack john hashcat sshpass ssh-audit whois \
+      ripgrep wget unzip xz-utils sqlite3 xxd \
+      python3-impacket python3-paramiko python3-scapy python3-requests \
+      python3-bs4 python3-lxml python3-yaml python3-jinja2 python3-tqdm; \
+    rm -rf /var/lib/apt/lists/*; \
+    find / -xdev -perm /6000 -type f -exec chmod a-s {} +
+COPY --from=panel-tools /usr/local/bin/httpx /usr/local/bin/subfinder /usr/local/bin/
+# These do not read HTTP_PROXY; they run through worker-tools/artex-tool-wrap.
+COPY --from=panel-tools /usr/local/bin/nuclei /usr/local/bin/katana /usr/local/bin/dalfox \
+     /usr/local/libexec/artex-tools/
+COPY worker-tools/artex-tool-wrap /usr/local/libexec/artex-tools/artex-tool-wrap
+COPY --from=panel-tools /opt/sqlmap /opt/sqlmap
+COPY --from=panel-tools /opt/nuclei-templates /opt/nuclei-templates
+# bbot is a Python 3.12 venv in the panel; bring that interpreter along under
+# its versioned name only, so the worker's own python3 (and frida) is untouched.
+COPY --from=panel-tools /usr/local/bin/python3.12 /usr/local/bin/python3.12
+COPY --from=panel-tools /usr/local/lib/python3.12 /usr/local/lib/python3.12
+COPY --from=panel-tools /usr/local/lib/libpython3.12.so.1.0 /usr/local/lib/libpython3.12.so.1.0
+COPY --from=panel-tools /opt/bbot /opt/bbot
+COPY --from=panel-tools /root/.bbot /opt/bbot-home
+RUN set -eux; \
+    ldconfig; \
+    ln -sf /usr/local/bin/python3.12 /opt/bbot/bin/python; \
+    printf '#!/bin/sh\nexec python3 /opt/sqlmap/sqlmap.py "$@"\n' > /usr/local/bin/sqlmap; \
+    chmod 0755 /usr/local/bin/sqlmap /usr/local/libexec/artex-tools/artex-tool-wrap; \
+    for t in nuclei katana dalfox hydra ncrack bbot; do \
+      ln -s /usr/local/libexec/artex-tools/artex-tool-wrap /usr/local/bin/$t; \
+    done; \
+    # readable by uid 10001 without rewriting (and so duplicating) every file
+    find /opt/sqlmap /opt/nuclei-templates /opt/bbot /opt/bbot-home \
+      \( -type d ! -perm -o+rx -exec chmod o+rx {} + \) -o \( -type f ! -perm -o+r -exec chmod o+r {} + \); \
+    nuclei -version >/dev/null; httpx -version >/dev/null; subfinder -version >/dev/null; \
+    katana -version >/dev/null; dalfox --version >/dev/null; sqlmap --version >/dev/null; \
+    command -v hydra ncrack john hashcat >/dev/null; \
+    HOME=/tmp bbot --version >/dev/null; rm -rf /tmp/.bbot; \
+    python3 -c 'import frida, impacket, requests'
+
 # Panel's default skill dir, so ${SKILL_DIR} paths resolve for Bash run here.
 COPY skills/ /app/skills/
 RUN chmod -R a+rX /app/skills
@@ -155,5 +209,7 @@ ENV HOME=/home/exec \
     LANG=C.UTF-8 \
     TERM=xterm \
     WORDLISTS_DIR=/opt/wordlists \
-    FFUF_WORDLISTS_DIR=/opt/wordlists
+    FFUF_WORDLISTS_DIR=/opt/wordlists \
+    NUCLEI_TEMPLATES_DIR=/opt/nuclei-templates \
+    DISABLE_NUCLEI_TEMPLATES_PUBLIC_DOWNLOAD=true
 CMD ["sleep", "infinity"]

@@ -1,0 +1,51 @@
+#!/bin/sh
+# Fork addition (lab/worker-full-toolset). Installed under several names in
+# /usr/local/bin of the worker image; runs the real tool with the task egress
+# proxy applied.
+#
+# The worker has no route of its own: the runner gives it HTTP_PROXY and
+# ALL_PROXY pointing at the task's egress proxy, which enforces task scope.
+# curl, httpx, sqlmap and ffuf read those variables. The tools below do not,
+# so without this they report "unreachable" on an in-scope target. An explicit
+# proxy argument from the caller is left alone.
+name=$(basename "$0")
+real=/usr/local/libexec/artex-tools/$name
+P=${HTTP_PROXY:-${http_proxy:-}}
+
+given() { # was a proxy already passed?
+  for a in "$@"; do
+    case $a in -proxy|--proxy|-proxy=*|--proxy=*|-p=http*|web.http_proxy=*) return 0 ;; esac
+  done
+  return 1
+}
+
+case $name in
+  nuclei|katana)
+    if [ -n "$P" ] && ! given "$@"; then set -- "$@" -proxy "$P"; fi ;;
+  dalfox)
+    case ${1:-} in
+      url|file|pipe|sxss|scan)
+        if [ -n "$P" ] && ! given "$@"; then set -- "$@" --proxy "$P"; fi ;;
+    esac ;;
+  hydra)
+    real=/usr/bin/hydra
+    if [ -z "${HYDRA_PROXY:-}" ] && [ -n "${ALL_PROXY:-}" ]; then
+      HYDRA_PROXY=$(printf '%s' "$ALL_PROXY" | sed 's/^socks5h:/socks5:/'); export HYDRA_PROXY
+    fi ;;
+  ncrack)
+    real=/usr/bin/ncrack
+    if [ -n "$P" ] && ! given "$@"; then set -- --proxy "$P" "$@"; fi ;;
+  bbot)
+    real=/opt/bbot/bin/bbot
+    # bbot wants a writable home holding its tools. The rootfs is read-only and
+    # the tools are 1.2 GB, so link the shipped ones into a home it can write.
+    h=${HOME:-/tmp}/.bbot
+    if [ ! -d "$h/tools" ]; then
+      mkdir -p "$h/tools" "$h/lib"
+      ln -s /opt/bbot-home/tools/* "$h/tools/" 2>/dev/null
+      ln -s /opt/bbot-home/lib/* "$h/lib/" 2>/dev/null
+      [ -d "$h/cache" ] || cp -r /opt/bbot-home/cache "$h/cache" 2>/dev/null
+    fi
+    if [ -n "$P" ] && ! given "$@"; then set -- "$@" -c "web.http_proxy=$P"; fi ;;
+esac
+exec "$real" "$@"
